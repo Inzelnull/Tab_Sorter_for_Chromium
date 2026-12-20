@@ -17,7 +17,7 @@
           <p class="app-subtitle">タブとタブグループの整然とした並び替え・ショートカット設定</p>
         </div>
       </div>
-      <div class="header-badge">v1.2.1</div>
+      <div id="versionBadge" class="header-badge">v1.2.2</div>
     </header>
 
     <main class="main-content">
@@ -47,18 +47,18 @@
               </div>
             </div>
             <div class="btn-group">
-              <button id="btnOpenShortcuts" class="btn btn-primary">
-                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
+              <button id="btnOpenShortcuts" type="button" class="btn btn-primary">
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true"><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h6"></path><polyline points="15 3 21 3 21 9"></polyline><line x1="10" y1="14" x2="21" y2="3"></line></svg>
                 ショートカット設定画面を開く
               </button>
-              <button id="btnCopyShortcutsUrl" class="btn btn-secondary" title="URLをクリップボードにコピー">
+              <button id="btnCopyShortcutsUrl" type="button" class="btn btn-secondary" title="URLをクリップボードにコピー">
                 URLをコピー
               </button>
             </div>
           </div>
 
           <!-- 手動案内の折りたたみ -->
-          <details class="guide-details">
+          <details id="manualGuideDetails" class="guide-details">
             <summary>もし上のボタンで設定画面が開かない場合の手順</summary>
             <ol class="step-list">
               <li>ブラウザの新しいタブを開きます。</li>
@@ -165,12 +165,12 @@
     </footer>
 
     <!-- 保存完了トースト通知 -->
-    <div id="toast" class="toast">
-      <span class="toast-icon">✓</span>
+    <div id="toast" class="toast" role="status" aria-live="polite">
+      <span class="toast-icon" aria-hidden="true">✓</span>
       <span class="toast-message">設定を保存しました</span>
     </div>
   </div>
 
-  <script src="options.js"></script>
+  <script type="module" src="options.js"></script>
 </body>
 </html>

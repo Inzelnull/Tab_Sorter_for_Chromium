@@ -1,207 +1,47 @@
 /**
  * Tab Sorter for Chromium - Chrome & Edge Extension
- * バックグラウンド・サービスクーカー (Service Worker)
- * 
+ * バックグラウンド・サービスワーカー (Service Worker / ES Module)
+ *
  * 【主な機能】
  * 1. タブおよびタブグループの整然としたソート（昇順 / 降順）
  * 2. 「タイトル順」および「URL順（ドメイン階層優先）」の両対応
  * 3. 自然順ソート（例: 1, 2, 10）および全角英数字の正規化対応（例: １, ２, Ａ）
  * 4. タブグループの所属構造を完全維持し、グループ外タブの後ろ（ウィンドウ末尾）に整列
- * 5. 同一ドメインの未所属タブを自動でタブグループ化（右クリックメニュー対応）
+ * 5. 同一ドメインの未所属Webタブ（http/https）を自動でタブグループ化（右クリックメニュー対応）
  * 6. キーボードショートカット（manifest commands）の受信と即時実行
- * 7. ユーザー設定（ストレージ）に応じた柔軟なデフォルト挙動
+ * 7. ユーザー設定（ストレージ）のホワイトリスト検証とデフォルト挙動反映
  * 8. 外部ライブラリ依存ゼロ（Vanilla JS）＆ 最小権限で安全な設計
  */
 
+import {
+  DEFAULT_SETTINGS,
+  sanitizeSettings,
+  compareTabs,
+  compareGroups,
+  isUngroupedTab,
+  planDomainGroups
+} from './lib/core.js';
+
 // =============================================================================
-// 定数およびユーティリティ設定
+// ユーザー設定の読み込み（ホワイトリスト検証付き）
 // =============================================================================
 
 /**
- * 自然順（1, 2, 10 等）および大文字小文字・アクセントを考慮した文字列比較用 Collator。
- * numeric: true により、文字列内の数値を数値順として自然に比較します。
- */
-const collator = new Intl.Collator(undefined, {
-  numeric: true,
-  sensitivity: 'base'
-});
-
-/**
- * 拡張機能のデフォルト設定値
- */
-const DEFAULT_SETTINGS = {
-  // アイコンクリック時のソート基準: 'url' (URL順) または 'title' (タイトル順)
-  defaultSortBy: 'url',
-  // アイコンクリック時の並び順: false (昇順), true (降順)
-  defaultDescending: false,
-  // URLソート時の方式: 'domain' (ドメイン優先・サイトごとにまとめる), 'full' (URL全体直接比較)
-  urlSortMode: 'domain'
-};
-
-/**
- * Chrome Storageからユーザー設定を読み込む補助関数。
- * 読み込みに失敗した場合や未保存の場合はデフォルト値を返します。
- * @returns {Promise<typeof DEFAULT_SETTINGS>}
+ * Chrome Storage からユーザー設定を読み込み、ホワイトリスト検証済みの設定を返します。
+ * 読み込みに失敗した場合や未保存・不正値の場合は安全なデフォルト値にフォールバックします。
+ *
+ * @returns {Promise<{ defaultSortBy: 'url'|'title', defaultDescending: boolean, urlSortMode: 'domain'|'full' }>}
  */
 async function getSettings() {
   try {
     if (chrome.storage && chrome.storage.sync) {
       const stored = await chrome.storage.sync.get(DEFAULT_SETTINGS);
-      return { ...DEFAULT_SETTINGS, ...stored };
+      return sanitizeSettings(stored);
     }
   } catch (error) {
     console.warn('Tab Sorter: 設定の取得に失敗したためデフォルト設定を使用します。', error);
   }
-  return { ...DEFAULT_SETTINGS };
-}
-
-// =============================================================================
-// 文字列比較・正規化ロジック
-// =============================================================================
-
-/**
- * 比較用に文字列を正規化します。
- * - NFKC正規化により、全角英数（'１' -> '1', 'Ａ' -> 'A'）などを半角に統一
- * - 前後の余分な空白文字をトリム
- * 
- * @param {string|null|undefined} str - 正規化対象の文字列
- * @returns {string} 正規化後の文字列
- */
-function normalizeForComparison(str) {
-  if (typeof str !== 'string') return '';
-  return str.normalize('NFKC').trim();
-}
-
-/**
- * 自然順・全角英数対応の汎用文字列比較関数
- * 
- * @param {string|null|undefined} a - 比較対象文字列 A
- * @param {string|null|undefined} b - 比較対象文字列 B
- * @param {boolean} [descending=false] - true の場合は降順、false の場合は昇順
- * @returns {number} 比較結果（負数: aが先、0: 等価、正数: bが先）
- */
-function compareStrings(a, b, descending = false) {
-  const normA = normalizeForComparison(a);
-  const normB = normalizeForComparison(b);
-  let res = collator.compare(normA, normB);
-
-  // 正規化後に同等と判定された場合（全角と半角の違いなど）、
-  // 元の文字列を使ってタイブレーク（順序の決定論的安定性を保つ）
-  if (res === 0) {
-    res = (a || '').localeCompare(b || '', undefined, { numeric: true });
-  }
-
-  return descending ? -res : res;
-}
-
-/**
- * URL文字列をホスト名、パス、生URLにパース・分解します。
- * サイト（ドメイン）ごとにグループ化して直感的にソートするために使用します。
- * 
- * @param {string|null|undefined} urlStr - 対象URL文字列
- * @returns {{ host: string, path: string, raw: string }}
- */
-function parseUrlForSort(urlStr) {
-  if (!urlStr || typeof urlStr !== 'string') {
-    return { host: '', path: '', raw: '' };
-  }
-  try {
-    const parsed = new URL(urlStr);
-    // www. の有無で同一サイトが分散しないよう、ホスト名から 'www.' を除去して小文字化
-    const host = parsed.hostname.toLowerCase().replace(/^www\./, '');
-    const path = parsed.pathname + parsed.search + parsed.hash;
-    return { host, path, raw: urlStr };
-  } catch {
-    // chrome://, edge://, file://, about:blank 等で URL パースに失敗した場合は
-    // 生のURL文字列をフォールバックとして保持
-    return { host: '', path: '', raw: urlStr };
-  }
-}
-
-/**
- * 2つのタブを比較するメイン比較関数
- * 
- * @param {chrome.tabs.Tab} tabA - 比較対象タブ A
- * @param {chrome.tabs.Tab} tabB - 比較対象タブ B
- * @param {'title'|'url'} [sortBy='title'] - ソート基準 ('title' または 'url')
- * @param {boolean} [descending=false] - true の場合は降順、false の場合は昇順
- * @param {'domain'|'full'} [urlSortMode='domain'] - URL比較時の方式
- * @returns {number} 比較結果
- */
-function compareTabs(tabA, tabB, sortBy = 'title', descending = false, urlSortMode = 'domain') {
-  let res = 0;
-
-  if (sortBy === 'url') {
-    // ----------------------------------------------------
-    // 【URL順ソート】
-    // ----------------------------------------------------
-    if (urlSortMode === 'domain') {
-      // 1. ドメイン（ホスト名）優先比較:
-      // これにより同じWebサイトのページ同士が綺麗に隣り合います
-      const infoA = parseUrlForSort(tabA.url);
-      const infoB = parseUrlForSort(tabB.url);
-
-      res = compareStrings(infoA.host, infoB.host, descending);
-
-      // 2. ホスト名が同一の場合は、パス・クエリで比較
-      if (res === 0) {
-        res = compareStrings(infoA.path, infoB.path, descending);
-      }
-
-      // 3. パスも同一の場合は、完全URL文字列で比較
-      if (res === 0) {
-        res = compareStrings(infoA.raw, infoB.raw, descending);
-      }
-    } else {
-      // 完全URL文字列での直接比較
-      res = compareStrings(tabA.url, tabB.url, descending);
-    }
-
-    // 4. URLが同一の場合は、ページタイトルでタイブレーク
-    if (res === 0) {
-      res = compareStrings(tabA.title, tabB.title, descending);
-    }
-
-  } else {
-    // ----------------------------------------------------
-    // 【タイトル順ソート】
-    // ----------------------------------------------------
-    // 1. ページタイトルで自然順比較
-    res = compareStrings(tabA.title, tabB.title, descending);
-
-    // 2. タイトルが完全に同じ場合は、URLでタイブレーク
-    if (res === 0) {
-      res = compareStrings(tabA.url, tabB.url, descending);
-    }
-  }
-
-  // ----------------------------------------------------
-  // 【最終タイブレーク】タブIDによる一意性の担保
-  // ----------------------------------------------------
-  if (res === 0) {
-    const idA = tabA.id || 0;
-    const idB = tabB.id || 0;
-    res = descending ? (idB - idA) : (idA - idB);
-  }
-
-  return res;
-}
-
-/**
- * タブグループ同士をグループ名（タイトル）で比較する関数
- * 
- * @param {{ id: number, title?: string }} groupA 
- * @param {{ id: number, title?: string }} groupB 
- * @param {boolean} [descending=false] 
- * @returns {number}
- */
-function compareGroups(groupA, groupB, descending = false) {
-  let res = compareStrings(groupA.title, groupB.title, descending);
-  // グループ名が同等の場合はグループIDで安定ソート
-  if (res === 0) {
-    res = descending ? (groupB.id - groupA.id) : (groupA.id - groupB.id);
-  }
-  return res;
+  return sanitizeSettings(DEFAULT_SETTINGS);
 }
 
 // =============================================================================
@@ -213,36 +53,37 @@ let isSorting = false;
 
 /**
  * 現在アクティブなウィンドウ内のタブおよびタブグループを並び替えます。
- * 
+ *
  * 【並び替えのルール】
  * 1. 最前列: ピン留めされたタブ（ピン留めタブ内でのみソート）
  * 2. 中間列: タブグループに属さない通常タブ（グループ外タブ同士でソート）
  * 3. 末尾列: タブグループ（グループ名順に末尾へ配置し、各グループ内でもタブをソート）
- * 
+ *
  * @param {Object} [options]
  * @param {'title'|'url'} [options.sortBy='title'] - ソート基準 ('title' or 'url')
  * @param {boolean} [options.descending=false] - true: 降順, false: 昇順
  */
 async function sortTabsInCurrentWindow({ sortBy = 'title', descending = false } = {}) {
-  // すでにソート処理が進行中の場合は重複実行を防止
   if (isSorting) {
     return;
   }
   isSorting = true;
 
+  const safeSortBy = sortBy === 'url' ? 'url' : 'title';
+  const safeDescending = Boolean(descending);
+
   try {
     // 実行中表示: ツールバーアイコンのバッジにローディングインジケータを表示
-    await chrome.action.setBadgeText({ text: '...' });
-    await chrome.action.setBadgeBackgroundColor({ color: '#6366F1' });
+    await setActionBadgeSafe('...', '#6366F1');
 
     // ユーザー設定（URLソート時のドメイン優先フラグなど）を取得
     const settings = await getSettings();
-    const urlSortMode = settings.urlSortMode || 'domain';
+    const urlSortMode = settings.urlSortMode;
 
     // 現在のウィンドウに所属するタブをすべて取得
     const tabs = await chrome.tabs.query({ currentWindow: true });
     if (!tabs || tabs.length <= 1) {
-      showBadgeFeedback(sortBy, descending);
+      showBadgeFeedback(safeSortBy, safeDescending);
       return;
     }
 
@@ -255,7 +96,6 @@ async function sortTabsInCurrentWindow({ sortBy = 'title', descending = false } 
     const ungroupedTabs = [];   // グループ外の通常タブ
     const groupedTabs = [];     // いずれかのタブグループに属するタブ
 
-    // Chrome/Edgeのタブグループ未所属を示す定数（未定義環境への安全対策含む）
     const TAB_GROUP_NONE = (chrome.tabGroups && chrome.tabGroups.TAB_GROUP_ID_NONE) !== undefined
       ? chrome.tabGroups.TAB_GROUP_ID_NONE
       : -1;
@@ -263,7 +103,7 @@ async function sortTabsInCurrentWindow({ sortBy = 'title', descending = false } 
     for (const tab of tabs) {
       if (tab.pinned) {
         pinnedTabs.push(tab);
-      } else if (tab.groupId === undefined || tab.groupId === null || tab.groupId === TAB_GROUP_NONE || tab.groupId < 0) {
+      } else if (isUngroupedTab(tab, TAB_GROUP_NONE)) {
         ungroupedTabs.push(tab);
       } else {
         groupedTabs.push(tab);
@@ -273,29 +113,26 @@ async function sortTabsInCurrentWindow({ sortBy = 'title', descending = false } 
     // -------------------------------------------------------------------------
     // ステップ 2: ピン留めタブおよびグループ外タブのソート
     // -------------------------------------------------------------------------
-    pinnedTabs.sort((a, b) => compareTabs(a, b, sortBy, descending, urlSortMode));
-    ungroupedTabs.sort((a, b) => compareTabs(a, b, sortBy, descending, urlSortMode));
+    pinnedTabs.sort((a, b) => compareTabs(a, b, safeSortBy, safeDescending, urlSortMode));
+    ungroupedTabs.sort((a, b) => compareTabs(a, b, safeSortBy, safeDescending, urlSortMode));
 
     // -------------------------------------------------------------------------
     // ステップ 3: タブグループ情報の収集とグループのソート
     // -------------------------------------------------------------------------
     const groupMap = new Map();
     if (chrome.tabGroups && chrome.tabGroups.get && groupedTabs.length > 0) {
-      // 存在するグループIDの一覧を抽出
       const distinctGroupIds = [...new Set(groupedTabs.map(t => t.groupId))];
       for (const gid of distinctGroupIds) {
         try {
           const groupInfo = await chrome.tabGroups.get(gid);
           groupMap.set(gid, groupInfo);
         } catch {
-          // グループ情報取得に失敗した場合は空タイトルで代替
           groupMap.set(gid, { id: gid, title: '' });
         }
       }
     }
 
-    // グループ自体のソート（グループタイトルで整列。昇順/降順は指定に追従）
-    const sortedGroups = Array.from(groupMap.values()).sort((a, b) => compareGroups(a, b, descending));
+    const sortedGroups = Array.from(groupMap.values()).sort((a, b) => compareGroups(a, b, safeDescending));
 
     // -------------------------------------------------------------------------
     // ステップ 4: タブの物理移動を実行
@@ -306,7 +143,7 @@ async function sortTabsInCurrentWindow({ sortBy = 'title', descending = false } 
       try {
         await chrome.tabs.move(pinnedTabs[i].id, { index: i });
       } catch (err) {
-        console.warn(`ピン留めタブ ${pinnedTabs[i].id} の移動に失敗:`, err);
+        console.warn('Tab Sorter: ピン留めタブの移動に失敗しました。', err);
       }
     }
 
@@ -316,57 +153,46 @@ async function sortTabsInCurrentWindow({ sortBy = 'title', descending = false } 
       try {
         await chrome.tabs.move(ungroupedTabs[i].id, { index: pinnedCount + i });
       } catch (err) {
-        console.warn(`非グループタブ ${ungroupedTabs[i].id} の移動に失敗:`, err);
+        console.warn('Tab Sorter: 非グループタブの移動に失敗しました。', err);
       }
     }
 
     // (C) 各タブグループをグループ名順に末尾へ配置し、各グループ内のタブも整列
     if (chrome.tabGroups && sortedGroups.length > 0) {
-      // まずタブグループ全体を、整列順にウィンドウ末尾 (index: -1) へ順次移動
       for (const group of sortedGroups) {
         try {
           await chrome.tabGroups.move(group.id, { index: -1 });
         } catch (err) {
-          console.warn(`タブグループ ${group.id} の末尾移動に失敗:`, err);
+          console.warn('Tab Sorter: タブグループの末尾移動に失敗しました。', err);
         }
       }
 
-      // 各グループ内のタブをソート順に並び替え
       for (const group of sortedGroups) {
         try {
-          // グループ移動後の最新タブ状態を取得
           const currentGroupTabs = await chrome.tabs.query({ windowId, groupId: group.id });
           if (!currentGroupTabs || currentGroupTabs.length <= 1) {
             continue;
           }
 
-          // グループ内のタブをソート
-          currentGroupTabs.sort((a, b) => compareTabs(a, b, sortBy, descending, urlSortMode));
+          currentGroupTabs.sort((a, b) => compareTabs(a, b, safeSortBy, safeDescending, urlSortMode));
 
-          // グループの先頭インデックスを取得
           let targetIndex = Math.min(...currentGroupTabs.map(t => t.index));
 
-          // グループの範囲内で順番に移動（グループ所属を保ったまま順序を整える）
           for (const tab of currentGroupTabs) {
             await chrome.tabs.move(tab.id, { index: targetIndex });
             targetIndex++;
           }
         } catch (err) {
-          console.warn(`グループ ${group.id} 内のタブ移動に失敗:`, err);
+          console.warn('Tab Sorter: グループ内のタブ移動に失敗しました。', err);
         }
       }
     }
 
-    // 完了フィードバックの表示
-    showBadgeFeedback(sortBy, descending);
+    showBadgeFeedback(safeSortBy, safeDescending);
 
   } catch (error) {
     console.error('Tab Sorter 処理エラー:', error);
-    try {
-      await chrome.action.setBadgeText({ text: 'ERR' });
-      await chrome.action.setBadgeBackgroundColor({ color: '#EF4444' });
-      setTimeout(() => chrome.action.setBadgeText({ text: '' }), 1500);
-    } catch {}
+    await showErrorBadge();
   } finally {
     isSorting = false;
   }
@@ -377,12 +203,13 @@ async function sortTabsInCurrentWindow({ sortBy = 'title', descending = false } 
 // =============================================================================
 
 /**
- * 現在アクティブなウィンドウ内の未所属タブを同一ドメインごとに自動でタブグループ化します。
- * 
+ * 現在アクティブなウィンドウ内の未所属Webタブ（http/https）を
+ * 同一ドメインごとに自動でタブグループ化します。
+ *
  * 【動作仕様】
- * 1. どのタブグループにも所属していないタブ（かつピン留めされていないタブ）のみを対象とする
- * 2. 同一ドメインのタブが2つ以上存在する場合のみグループを作成する（1タブのみはグループ化せずそのまま残す）
- * 3. タブグループの位置は、そのタブグループに所属するタブの中で一番先頭（最小インデックス）にあったものの位置とする
+ * 1. どのタブグループにも所属していない非ピン留めの http/https タブのみを対象とする
+ * 2. 同一ドメインのタブが2つ以上存在する場合のみグループを作成する
+ * 3. タブグループの位置は、所属タブの中で一番先頭（最小インデックス）にあった位置とする
  * 4. タブグループ内の並びは機能を実行する前の並びのままとする
  * 5. タブグループ名はドメイン名（'www.' を除いたホスト名）とする
  */
@@ -393,10 +220,8 @@ async function groupTabsByDomainInCurrentWindow() {
   isSorting = true;
 
   try {
-    await chrome.action.setBadgeText({ text: '...' });
-    await chrome.action.setBadgeBackgroundColor({ color: '#6366F1' });
+    await setActionBadgeSafe('...', '#6366F1');
 
-    // tabGroups API が利用可能かチェック
     if (!chrome.tabGroups || !chrome.tabs.group) {
       console.warn('Tab Sorter: お使いのブラウザはタブグループAPIに対応していません。');
       showBadgeMessage('N/A', '#EF4444', 'タブグループAPI非対応');
@@ -413,65 +238,12 @@ async function groupTabsByDomainInCurrentWindow() {
       ? chrome.tabGroups.TAB_GROUP_ID_NONE
       : -1;
 
-    // どのタブグループにも所属していないタブのみを判定
-    function isUngrouped(t) {
-      return !t.pinned && (t.groupId === undefined || t.groupId === null || t.groupId === TAB_GROUP_NONE || t.groupId < 0);
-    }
+    // 1〜3. 作成対象グループおよび理想の最終並び順を計算
+    const { groupsToCreate, finalTabs } = planDomainGroups(tabs, TAB_GROUP_NONE);
 
-    // 1. 未所属タブをドメインごとに集約（元の並び順を維持）
-    const domainTabsMap = new Map();
-    for (const tab of tabs) {
-      if (isUngrouped(tab)) {
-        const domain = parseUrlForSort(tab.url).host;
-        if (domain) {
-          if (!domainTabsMap.has(domain)) {
-            domainTabsMap.set(domain, []);
-          }
-          domainTabsMap.get(domain).push(tab);
-        }
-      }
-    }
-
-    // 2. 2つ以上のタブがあるドメインのみをグループ化対象とする
-    const targetDomainMap = new Map();
-    for (const [domain, dTabs] of domainTabsMap.entries()) {
-      if (dTabs.length >= 2) {
-        targetDomainMap.set(domain, dTabs);
-      }
-    }
-
-    if (targetDomainMap.size === 0) {
+    if (groupsToCreate.length === 0) {
       showBadgeMessage('0GRP', '#10B981', 'グループ化対象の同一ドメインタブがありません');
       return;
-    }
-
-    // 3. 理想の最終並び順 (finalTabs) および作成するグループの情報を構築
-    // 各タブを走査し、グループ化対象ドメインの最初のタブに遭遇した位置へそのドメインの全タブを配置
-    const groupsToCreate = [];
-    const handledDomains = new Set();
-    const finalTabs = [];
-
-    for (const tab of tabs) {
-      if (isUngrouped(tab)) {
-        const domain = parseUrlForSort(tab.url).host;
-        if (targetDomainMap.has(domain)) {
-          if (!handledDomains.has(domain)) {
-            handledDomains.add(domain);
-            const dTabs = targetDomainMap.get(domain);
-            groupsToCreate.push({
-              domain,
-              tabs: dTabs,
-              firstIndex: tab.index
-            });
-            for (const dt of dTabs) {
-              finalTabs.push(dt);
-            }
-          }
-          // 後続の同一ドメインタブはスキップ（既に dTabs で配置済み）
-          continue;
-        }
-      }
-      finalTabs.push(tab);
     }
 
     // 4. 新規タブグループの作成とタイトル設定
@@ -485,7 +257,8 @@ async function groupTabsByDomainInCurrentWindow() {
           tabToGroupIdMap.set(t.id, groupId);
         }
       } catch (err) {
-        console.warn(`ドメイン ${g.domain} のグループ作成に失敗:`, err);
+        // プライバシー保護のため、閲覧ドメイン名はログへ出力しない
+        console.warn('Tab Sorter: タブグループの作成に失敗しました。', err);
       }
     }
 
@@ -510,7 +283,6 @@ async function groupTabsByDomainInCurrentWindow() {
       }
     }
 
-    // 左から順に確定位置へ移動
     let currentIndex = 0;
     for (const item of items) {
       try {
@@ -522,14 +294,14 @@ async function groupTabsByDomainInCurrentWindow() {
           currentIndex += 1;
         }
       } catch (moveErr) {
-        console.warn(`アイテム移動エラー:`, moveErr);
+        console.warn('Tab Sorter: アイテム移動エラー:', moveErr);
       }
     }
 
     // 6. 各グループ内の並び順が元通りの順序になっているか確認・担保
     for (const g of groupsToCreate) {
       const gId = tabToGroupIdMap.get(g.tabs[0].id);
-      if (!gId) continue;
+      if (gId === undefined) continue;
       try {
         const currentGTabs = await chrome.tabs.query({ windowId: tabs[0].windowId, groupId: gId });
         if (currentGTabs && currentGTabs.length > 1) {
@@ -539,21 +311,16 @@ async function groupTabsByDomainInCurrentWindow() {
           }
         }
       } catch (innerErr) {
-        console.warn(`グループ内タブ並び調整エラー:`, innerErr);
+        console.warn('Tab Sorter: グループ内タブ並び調整エラー:', innerErr);
       }
     }
 
-    // 完了フィードバック
     const groupCount = groupsToCreate.length;
     showBadgeMessage(`${groupCount}GRP`, '#10B981', `同一ドメインで ${groupCount} 個のタブグループを作成完了`);
 
   } catch (error) {
     console.error('Tab Sorter グループ作成エラー:', error);
-    try {
-      await chrome.action.setBadgeText({ text: 'ERR' });
-      await chrome.action.setBadgeBackgroundColor({ color: '#EF4444' });
-      setTimeout(() => chrome.action.setBadgeText({ text: '' }), 1500);
-    } catch {}
+    await showErrorBadge();
   } finally {
     isSorting = false;
   }
@@ -563,42 +330,76 @@ async function groupTabsByDomainInCurrentWindow() {
 // バッジフィードバック表示
 // =============================================================================
 
-/**
- * ツールバーアイコンに一時的なバッジとツールチップを表示します。
- * 
- * @param {string} badgeText 
- * @param {string} badgeColor 
- * @param {string} titleText 
- */
-function showBadgeMessage(badgeText, badgeColor, titleText) {
-  chrome.action.setBadgeText({ text: badgeText });
-  chrome.action.setBadgeBackgroundColor({ color: badgeColor });
-  chrome.action.setTitle({ title: `Tab Sorter: ${titleText}` });
+let badgeResetTimer = null;
 
-  // 1.5秒後にバッジを消去し、デフォルトのツールチップに戻す
-  setTimeout(() => {
-    chrome.action.setBadgeText({ text: '' });
-    chrome.action.setTitle({
-      title: 'タブをソート（右クリックでメニュー・オプション）'
-    });
+/**
+ * ツールバーバッジのテキストと背景色を安全に設定します。
+ *
+ * @param {string} text
+ * @param {string} [color]
+ */
+async function setActionBadgeSafe(text, color) {
+  try {
+    await chrome.action.setBadgeText({ text });
+    if (color) {
+      await chrome.action.setBadgeBackgroundColor({ color });
+    }
+  } catch {
+    // ウィンドウクローズ時など、一時的なUIコンテキスト喪失を安全に無視
+  }
+}
+
+/**
+ * エラー時のバッジ表示を行います。
+ */
+async function showErrorBadge() {
+  await setActionBadgeSafe('ERR', '#EF4444');
+  scheduleBadgeReset();
+}
+
+/**
+ * 一定時間後にバッジとツールチップを初期状態へ戻します。
+ */
+function scheduleBadgeReset() {
+  if (badgeResetTimer !== null) {
+    clearTimeout(badgeResetTimer);
+  }
+  badgeResetTimer = setTimeout(() => {
+    badgeResetTimer = null;
+    void setActionBadgeSafe('');
+    Promise.resolve(
+      chrome.action.setTitle({
+        title: 'タブをソート（右クリックでメニュー・オプション）'
+      })
+    ).catch(() => {});
   }, 1500);
 }
 
 /**
- * ソート完了時にツールバーアイコンに視覚的フィードバック（バッジおよびツールチップ）を表示します。
- * 
+ * ツールバーアイコンに一時的なバッジとツールチップを表示します。
+ *
+ * @param {string} badgeText
+ * @param {string} badgeColor
+ * @param {string} titleText
+ */
+function showBadgeMessage(badgeText, badgeColor, titleText) {
+  void setActionBadgeSafe(badgeText, badgeColor);
+  Promise.resolve(
+    chrome.action.setTitle({ title: `Tab Sorter: ${titleText}` })
+  ).catch(() => {});
+
+  scheduleBadgeReset();
+}
+
+/**
+ * ソート完了時にツールバーアイコンに視覚的フィードバックを表示します。
+ *
  * @param {'title'|'url'} sortBy - ソート基準
  * @param {boolean} descending - 降順かどうか
  */
 function showBadgeFeedback(sortBy, descending) {
   const isUrl = sortBy === 'url';
-  
-  // バッジテキスト: 最大4文字程度で視認性よく短縮表示
-  // タイトル昇順: 'ASC' / 降順: 'DESC'
-  // URL昇順: 'U-UP' / 降順: 'U-DN'
   const badgeText = isUrl ? (descending ? 'U-DN' : 'U-UP') : (descending ? 'DESC' : 'ASC');
-  
-  // バッジ背景色: 昇順はエメラルドグリーン (#10B981)、降順はアンバーオレンジ (#F59E0B)
   const badgeColor = descending ? '#F59E0B' : '#10B981';
 
   const typeName = isUrl ? 'URL' : 'タイトル';
@@ -618,8 +419,8 @@ function showBadgeFeedback(sortBy, descending) {
 chrome.action.onClicked.addListener(async () => {
   const settings = await getSettings();
   await sortTabsInCurrentWindow({
-    sortBy: settings.defaultSortBy || 'url',
-    descending: !!settings.defaultDescending
+    sortBy: settings.defaultSortBy,
+    descending: settings.defaultDescending
   });
 });
 
@@ -630,106 +431,101 @@ chrome.action.onClicked.addListener(async () => {
 chrome.commands.onCommand.addListener(async (command) => {
   switch (command) {
     case 'sort_title_asc':
-      // タイトル昇順
       await sortTabsInCurrentWindow({ sortBy: 'title', descending: false });
       break;
     case 'sort_title_desc':
-      // タイトル降順
       await sortTabsInCurrentWindow({ sortBy: 'title', descending: true });
       break;
     case 'sort_url_asc':
-      // URL昇順
       await sortTabsInCurrentWindow({ sortBy: 'url', descending: false });
       break;
     case 'sort_url_desc':
-      // URL降順
       await sortTabsInCurrentWindow({ sortBy: 'url', descending: true });
       break;
     default:
-      console.warn(`未知のコマンドを受信しました: ${command}`);
+      console.warn('Tab Sorter: 未知のコマンドを受信しました。');
       break;
   }
 });
 
 /**
  * 3. 右クリックコンテキストメニューの生成
- * 
+ *
  * 【重要: Chromium 仕様 (ACTION_MENU_TOP_LEVEL_LIMIT)】
  * 拡張機能のアクションアイコン（contexts: ['action']）の右クリックメニューには、
  * ブラウザ側の仕様として最大 6 個までしかトップレベル項目を配置できません。
  * （区切り線 separator も 1 つの項目としてカウントされます）
- * 6 個を超えた項目は Chrome により無視（非表示）されるため、
- * ここでは厳密に 6 個以内で直感的な構成に整えています。
  * （※設定画面はChromeが右クリックメニューに「オプション」として自動生成するため自前追加は不要）
  */
-async function setupContextMenus() {
-  try {
-    // 既存のコンテキストメニューを一旦クリア
-    if (chrome.contextMenus && chrome.contextMenus.removeAll) {
-      await chrome.contextMenus.removeAll();
-    }
+let menuSetupPromise = null;
 
-    // トップレベル最大6項目（ソート4種 + 区切り線 + 同一ドメイングループ作成）
-    const menuItems = [
-      // 1. タイトル昇順ソート
-      {
-        id: 'sort_title_asc',
-        title: 'タイトル昇順でソート (A → Z, 1 → 9)',
-        contexts: ['action']
-      },
-      // 2. タイトル降順ソート
-      {
-        id: 'sort_title_desc',
-        title: 'タイトル降順でソート (Z → A, 9 → 1)',
-        contexts: ['action']
-      },
-      // 3. URL昇順ソート
-      {
-        id: 'sort_url_asc',
-        title: 'URL昇順でソート (ドメイン・パス順)',
-        contexts: ['action']
-      },
-      // 4. URL降順ソート
-      {
-        id: 'sort_url_desc',
-        title: 'URL降順でソート (ドメイン・パス順)',
-        contexts: ['action']
-      },
-      // 5. 区切り線（ソート操作とグループ化操作の境界）
-      {
-        id: 'sep_group',
-        type: 'separator',
-        contexts: ['action']
-      },
-      // 6. 同一ドメインでタブグループ作成
-      {
-        id: 'group_by_domain',
-        title: '同一ドメインでタブグループを作成',
-        contexts: ['action']
-      }
-    ];
-
-    for (const item of menuItems) {
-      chrome.contextMenus.create(item, () => {
-        if (chrome.runtime.lastError) {
-          // 重複等の警告を安全に無視
-          void chrome.runtime.lastError;
-        }
-      });
-    }
-  } catch (error) {
-    console.warn('Tab Sorter: コンテキストメニューのセットアップ中にエラー:', error);
+function setupContextMenus() {
+  if (menuSetupPromise) {
+    return menuSetupPromise;
   }
+
+  menuSetupPromise = (async () => {
+    try {
+      if (chrome.contextMenus && chrome.contextMenus.removeAll) {
+        await chrome.contextMenus.removeAll();
+      }
+
+      const menuItems = [
+        {
+          id: 'sort_title_asc',
+          title: 'タイトル昇順でソート (A → Z, 1 → 9)',
+          contexts: ['action']
+        },
+        {
+          id: 'sort_title_desc',
+          title: 'タイトル降順でソート (Z → A, 9 → 1)',
+          contexts: ['action']
+        },
+        {
+          id: 'sort_url_asc',
+          title: 'URL昇順でソート (ドメイン・パス順)',
+          contexts: ['action']
+        },
+        {
+          id: 'sort_url_desc',
+          title: 'URL降順でソート (ドメイン・パス順)',
+          contexts: ['action']
+        },
+        {
+          id: 'sep_group',
+          type: 'separator',
+          contexts: ['action']
+        },
+        {
+          id: 'group_by_domain',
+          title: '同一ドメインでタブグループを作成',
+          contexts: ['action']
+        }
+      ];
+
+      for (const item of menuItems) {
+        chrome.contextMenus.create(item, () => {
+          if (chrome.runtime.lastError) {
+            void chrome.runtime.lastError;
+          }
+        });
+      }
+    } catch (error) {
+      console.warn('Tab Sorter: コンテキストメニューのセットアップ中にエラー:', error);
+    } finally {
+      menuSetupPromise = null;
+    }
+  })();
+
+  return menuSetupPromise;
 }
 
-// 拡張機能インストールまたはアップデート・再読み込み時
 chrome.runtime.onInstalled.addListener(() => {
-  setupContextMenus();
+  void setupContextMenus();
 });
 
-// ブラウザ起動時にも最新のメニュー状態を担保
 chrome.runtime.onStartup.addListener(() => {
-  setupContextMenus();
+  void setupContextMenus();
 });
 
 /**
@@ -751,14 +547,6 @@ chrome.contextMenus.onClicked.addListener(async (info) => {
       break;
     case 'group_by_domain':
       await groupTabsByDomainInCurrentWindow();
-      break;
-    case 'open_options':
-      // 設定画面（options_ui）を開く
-      if (chrome.runtime.openOptionsPage) {
-        chrome.runtime.openOptionsPage();
-      } else {
-        chrome.tabs.create({ url: chrome.runtime.getURL('options.html') });
-      }
       break;
     default:
       break;

@@ -1,6 +1,13 @@
 # Logs
 *.log
 
+# Build & distribution artifacts
+*.zip
+dist/
+
+# Dependencies (project maintains zero dependencies)
+node_modules/
+
 # OS generated files
 Thumbs.db
 ehthumbs.db

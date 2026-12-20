@@ -1,35 +1,41 @@
 /**
- * Tab Sorter for Chromium - オプション設定スクリプト (options.js)
- * 
+ * Tab Sorter for Chromium - オプション設定スクリプト (options.js / ES Module)
+ *
  * 【主な役割】
- * 1. 登録されているキーボードショートカット一覧の動的取得・画面描画 (chrome.commands.getAll)
+ * 1. 登録されているキーボードショートカット一覧の動的取得・安全なDOM描画 (chrome.commands.getAll)
  * 2. ブラウザ（Chrome / Edge）に応じたショートカット設定ページへの誘導・タブオープン
- * 3. ユーザー設定（ソート基準、ソート方向、URL比較方式）の取得・保存 (chrome.storage.sync)
+ * 3. ユーザー設定（ソート基準、ソート方向、URL比較方式）の検証付き取得・保存 (chrome.storage.sync)
  * 4. 設定変更時の自動保存とフィードバック（トースト通知）
+ *
+ * 【セキュリティ方針】
+ * - innerHTML を一切使用せず、DOM API（createElement / textContent / replaceChildren）のみで描画
+ * - 非推奨API（document.execCommand 等）を使用せず、標準 Clipboard API のみを使用
+ * - ストレージ読み書き時に必ずホワイトリスト検証（sanitizeSettings）を実施
  */
 
-// =============================================================================
-// 定数定義 & 初期設定
-// =============================================================================
+import { DEFAULT_SETTINGS, sanitizeSettings } from './lib/core.js';
 
-/**
- * 拡張機能のデフォルト設定
- */
-const DEFAULT_SETTINGS = {
-  defaultSortBy: 'url',         // 'url' または 'title'
-  defaultDescending: 'false',   // 'false' (昇順) または 'true' (降順) ※select要素の値として文字列
-  urlSortMode: 'domain'         // 'domain' (ドメイン優先) または 'full' (完全URL)
-};
+// =============================================================================
+// 定数定義
+// =============================================================================
 
 /**
  * 各コマンド名に対する人間向けのわかりやすい日本語表示ラベル
  */
-const COMMAND_LABELS = {
+const COMMAND_LABELS = Object.freeze({
   sort_title_asc: 'タイトル昇順ソート (A → Z, 1 → 9)',
   sort_title_desc: 'タイトル降順ソート (Z → A, 9 → 1)',
   sort_url_asc: 'URL昇順ソート (ドメイン・パス順)',
   sort_url_desc: 'URL降順ソート (ドメイン・パス順)'
-};
+});
+
+/**
+ * 許可されたブラウザ内部ショートカット設定URL（ホワイトリスト固定）
+ */
+const BROWSER_SHORTCUTS_URLS = Object.freeze({
+  edge: 'edge://extensions/shortcuts',
+  chrome: 'chrome://extensions/shortcuts'
+});
 
 // =============================================================================
 // ブラウザ判定とショートカット設定URLの決定
@@ -38,25 +44,28 @@ const COMMAND_LABELS = {
 /**
  * ユーザーが利用しているブラウザ（Chrome または Edge）を判定し、
  * 対応するショートカット設定画面の内部URLを返します。
- * 
+ *
  * @returns {string} 'edge://extensions/shortcuts' または 'chrome://extensions/shortcuts'
  */
 function getBrowserShortcutsUrl() {
-  const ua = navigator.userAgent;
-  // Edge の User-Agent には 'Edg/' が含まれます
+  const ua = typeof navigator !== 'undefined' && typeof navigator.userAgent === 'string'
+    ? navigator.userAgent
+    : '';
   if (ua.includes('Edg/')) {
-    return 'edge://extensions/shortcuts';
+    return BROWSER_SHORTCUTS_URLS.edge;
   }
-  return 'chrome://extensions/shortcuts';
+  return BROWSER_SHORTCUTS_URLS.chrome;
 }
 
 // =============================================================================
 // DOM要素の参照
 // =============================================================================
+const versionBadgeEl = document.getElementById('versionBadge');
 const shortcutsListEl = document.getElementById('shortcutsList');
 const btnOpenShortcuts = document.getElementById('btnOpenShortcuts');
 const btnCopyShortcutsUrl = document.getElementById('btnCopyShortcutsUrl');
 const shortcutsUrlTextEl = document.getElementById('shortcutsUrlText');
+const manualGuideDetailsEl = document.getElementById('manualGuideDetails');
 
 const selectSortBy = document.getElementById('defaultSortBy');
 const selectDescending = document.getElementById('defaultDescending');
@@ -64,81 +73,102 @@ const selectUrlSortMode = document.getElementById('urlSortMode');
 const toastEl = document.getElementById('toast');
 
 // =============================================================================
-// ショートカットキー一覧の描画
+// 安全なDOM生成ヘルパー（innerHTML 不使用）
 // =============================================================================
 
 /**
- * ショートカット文字列（例: "Alt+Shift+S"）を、
- * 立体感のあるキートップ要素（<kbd>）に分解してHTML生成します。
- * 
- * @param {string} shortcutStr 
- * @returns {string} HTML文字列
+ * プレースホルダーメッセージ要素を安全に描画します。
+ *
+ * @param {HTMLElement} container
+ * @param {string} message
  */
-function formatShortcutKeysHtml(shortcutStr) {
-  if (!shortcutStr || shortcutStr.trim() === '') {
-    return '<span class="key-none">未割り当て</span>';
-  }
-
-  // '+' で分割して各キーを <kbd> タグで包む
-  const keys = shortcutStr.split('+');
-  return keys
-    .map(key => `<kbd>${escapeHtml(key.trim())}</kbd>`)
-    .join('<span class="key-separator">+</span>');
+function renderPlaceholder(container, message) {
+  const placeholder = document.createElement('div');
+  placeholder.className = 'loading-placeholder';
+  placeholder.textContent = message;
+  container.replaceChildren(placeholder);
 }
 
 /**
- * HTMLエスケープ処理
- * @param {string} str 
- * @returns {string}
+ * ショートカット文字列（例: "Alt+Shift+S"）を、
+ * 立体感のあるキートップ要素（<kbd>）の DocumentFragment として生成します。
+ *
+ * @param {string|undefined|null} shortcutStr
+ * @returns {DocumentFragment}
  */
-function escapeHtml(str) {
-  return str
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/"/g, '&quot;')
-    .replace(/'/g, '&#039;');
+function createShortcutKeysFragment(shortcutStr) {
+  const fragment = document.createDocumentFragment();
+
+  if (!shortcutStr || typeof shortcutStr !== 'string' || shortcutStr.trim() === '') {
+    const noneSpan = document.createElement('span');
+    noneSpan.className = 'key-none';
+    noneSpan.textContent = '未割り当て';
+    fragment.appendChild(noneSpan);
+    return fragment;
+  }
+
+  const keys = shortcutStr.split('+');
+  keys.forEach((key, index) => {
+    if (index > 0) {
+      const sep = document.createElement('span');
+      sep.className = 'key-separator';
+      sep.textContent = '+';
+      fragment.appendChild(sep);
+    }
+    const kbd = document.createElement('kbd');
+    kbd.textContent = key.trim();
+    fragment.appendChild(kbd);
+  });
+
+  return fragment;
 }
 
 /**
  * 現在ブラウザに登録されているショートカット情報を取得し、
- * オプション画面の一覧部分にレンダリングします。
+ * オプション画面の一覧部分に安全にレンダリングします。
  */
 async function loadAndRenderShortcuts() {
+  if (!shortcutsListEl) return;
+
   if (!chrome.commands || !chrome.commands.getAll) {
-    shortcutsListEl.innerHTML = '<div class="loading-placeholder">ショートカットAPIに対応していません。</div>';
+    renderPlaceholder(shortcutsListEl, 'ショートカットAPIに対応していません。');
     return;
   }
 
   try {
     const commands = await chrome.commands.getAll();
-    shortcutsListEl.innerHTML = '';
-
-    // manifest.json で定義したコマンドを一覧表示
     const validCommands = commands.filter(cmd => cmd.name && cmd.name !== '_execute_action');
 
     if (validCommands.length === 0) {
-      shortcutsListEl.innerHTML = '<div class="loading-placeholder">ショートカットが見つかりませんでした。</div>';
+      renderPlaceholder(shortcutsListEl, 'ショートカットが見つかりませんでした。');
       return;
     }
+
+    const fragment = document.createDocumentFragment();
 
     for (const cmd of validCommands) {
       const row = document.createElement('div');
       row.className = 'shortcut-row';
 
-      const label = COMMAND_LABELS[cmd.name] || cmd.description || cmd.name;
-      const keysHtml = formatShortcutKeysHtml(cmd.shortcut);
+      const nameSpan = document.createElement('span');
+      nameSpan.className = 'shortcut-name';
+      nameSpan.textContent = Object.prototype.hasOwnProperty.call(COMMAND_LABELS, cmd.name)
+        ? COMMAND_LABELS[cmd.name]
+        : (cmd.description || cmd.name);
 
-      row.innerHTML = `
-        <span class="shortcut-name">${escapeHtml(label)}</span>
-        <div class="shortcut-keys">${keysHtml}</div>
-      `;
+      const keysDiv = document.createElement('div');
+      keysDiv.className = 'shortcut-keys';
+      keysDiv.appendChild(createShortcutKeysFragment(cmd.shortcut));
 
-      shortcutsListEl.appendChild(row);
+      row.appendChild(nameSpan);
+      row.appendChild(keysDiv);
+      fragment.appendChild(row);
     }
+
+    shortcutsListEl.replaceChildren(fragment);
   } catch (err) {
-    console.error('ショートカット一覧の取得に失敗:', err);
-    shortcutsListEl.innerHTML = '<div class="loading-placeholder">ショートカットの取得に失敗しました。</div>';
+    console.error('Tab Sorter: ショートカット一覧の取得に失敗しました。', err);
+    renderPlaceholder(shortcutsListEl, 'ショートカットの取得に失敗しました。');
   }
 }
 
@@ -148,37 +178,52 @@ async function loadAndRenderShortcuts() {
 
 /**
  * ブラウザの拡張機能ショートカット設定ページを開きます。
- * セキュリティ制限で直接開けない場合は、フォールバックとしてURLをクリップボードにコピーします。
+ * セキュリティ制限で直接開けない場合は、手動手順を展開しURLをコピーします。
  */
 async function openShortcutsPage() {
   const url = getBrowserShortcutsUrl();
   try {
-    // 新しいタブでショートカット設定ページを開く
     await chrome.tabs.create({ url });
   } catch (error) {
-    console.warn('ショートカット画面の直接オープンに失敗。クリップボードへコピーします:', error);
-    copyShortcutsUrl();
-    alert(`ブラウザのセキュリティ設定により自動で開けませんでした。\nアドレスバーに以下のURLを貼り付けて開いてください:\n\n${url}`);
+    console.warn('Tab Sorter: ショートカット画面の直接オープンに失敗しました。', error);
+    if (manualGuideDetailsEl) {
+      manualGuideDetailsEl.open = true;
+    }
+    const copied = await copyShortcutsUrl(false);
+    if (copied) {
+      showToast('直接開けなかったためURLをコピーしました。アドレスバーに貼り付けてください');
+    } else {
+      showToast('下の案内手順に沿ってアドレスバーからショートカット設定画面を開いてください');
+    }
   }
 }
 
 /**
- * ショートカット設定画面のURLをクリップボードにコピー
+ * ショートカット設定画面のURLを標準 Clipboard API でクリップボードにコピーします。
+ *
+ * @param {boolean} [notify=true] - トースト通知を表示するか
+ * @returns {Promise<boolean>} コピーに成功した場合は true
  */
-async function copyShortcutsUrl() {
+async function copyShortcutsUrl(notify = true) {
   const url = getBrowserShortcutsUrl();
   try {
+    if (!navigator.clipboard || typeof navigator.clipboard.writeText !== 'function') {
+      throw new Error('Clipboard API is unavailable');
+    }
     await navigator.clipboard.writeText(url);
-    showToast('URLをクリップボードにコピーしました！');
-  } catch {
-    // Clipboard API が使えない場合のフォールバック
-    const input = document.createElement('input');
-    input.value = url;
-    document.body.appendChild(input);
-    input.select();
-    document.execCommand('copy');
-    document.body.removeChild(input);
-    showToast('URLをクリップボードにコピーしました！');
+    if (notify) {
+      showToast('URLをクリップボードにコピーしました！');
+    }
+    return true;
+  } catch (err) {
+    console.warn('Tab Sorter: クリップボードへのコピーに失敗しました。', err);
+    if (manualGuideDetailsEl) {
+      manualGuideDetailsEl.open = true;
+    }
+    if (notify) {
+      showToast('コピーに失敗しました。下の手順欄のURLを手動でコピーしてください');
+    }
+    return false;
   }
 }
 
@@ -187,49 +232,48 @@ async function copyShortcutsUrl() {
 // =============================================================================
 
 /**
- * 保存済みの設定をストレージから読み込み、フォーム要素に反映します。
+ * 保存済みの設定をストレージから読み込み、検証後にフォーム要素へ反映します。
  */
 async function loadSettings() {
   try {
-    const stored = await chrome.storage.sync.get({
-      defaultSortBy: DEFAULT_SETTINGS.defaultSortBy,
-      defaultDescending: false,
-      urlSortMode: DEFAULT_SETTINGS.urlSortMode
-    });
+    const stored = await chrome.storage.sync.get(DEFAULT_SETTINGS);
+    const safe = sanitizeSettings(stored);
 
-    selectSortBy.value = stored.defaultSortBy || DEFAULT_SETTINGS.defaultSortBy;
-    selectDescending.value = stored.defaultDescending ? 'true' : 'false';
-    selectUrlSortMode.value = stored.urlSortMode || DEFAULT_SETTINGS.urlSortMode;
+    selectSortBy.value = safe.defaultSortBy;
+    selectDescending.value = safe.defaultDescending ? 'true' : 'false';
+    selectUrlSortMode.value = safe.urlSortMode;
   } catch (err) {
-    console.error('設定の読み込みに失敗:', err);
+    console.error('Tab Sorter: 設定の読み込みに失敗しました。', err);
   }
 }
 
 /**
- * 現在のフォーム値を取得し、ストレージに自動保存します。
+ * 現在のフォーム値を検証し、ストレージに自動保存します。
  */
 async function saveSettings() {
   try {
-    const newSettings = {
+    const validated = sanitizeSettings({
       defaultSortBy: selectSortBy.value,
       defaultDescending: selectDescending.value === 'true',
       urlSortMode: selectUrlSortMode.value
-    };
+    });
 
-    await chrome.storage.sync.set(newSettings);
+    await chrome.storage.sync.set(validated);
     showToast('設定を保存しました');
   } catch (err) {
-    console.error('設定の保存に失敗:', err);
+    console.error('Tab Sorter: 設定の保存に失敗しました。', err);
     showToast('設定の保存に失敗しました');
   }
 }
 
 /**
  * トースト通知を表示する補助関数
- * @param {string} message 
+ *
+ * @param {string} message
  */
 let toastTimeout = null;
 function showToast(message) {
+  if (!toastEl) return;
   const msgEl = toastEl.querySelector('.toast-message');
   if (msgEl) msgEl.textContent = message;
 
@@ -238,7 +282,7 @@ function showToast(message) {
 
   toastTimeout = setTimeout(() => {
     toastEl.classList.remove('show');
-  }, 2200);
+  }, 2400);
 }
 
 // =============================================================================
@@ -246,6 +290,14 @@ function showToast(message) {
 // =============================================================================
 
 document.addEventListener('DOMContentLoaded', async () => {
+  // manifest.json のバージョンを動的にバッジへ反映
+  if (versionBadgeEl && chrome.runtime && typeof chrome.runtime.getManifest === 'function') {
+    const manifest = chrome.runtime.getManifest();
+    if (manifest && typeof manifest.version === 'string') {
+      versionBadgeEl.textContent = `v${manifest.version}`;
+    }
+  }
+
   // ブラウザごとのURL案内テキストを更新
   const targetUrl = getBrowserShortcutsUrl();
   if (shortcutsUrlTextEl) {
@@ -257,11 +309,13 @@ document.addEventListener('DOMContentLoaded', async () => {
   await loadAndRenderShortcuts();
 
   // イベントリスナーのバインド
-  btnOpenShortcuts.addEventListener('click', openShortcutsPage);
-  btnCopyShortcutsUrl.addEventListener('click', copyShortcutsUrl);
+  btnOpenShortcuts?.addEventListener('click', openShortcutsPage);
+  btnCopyShortcutsUrl?.addEventListener('click', () => {
+    void copyShortcutsUrl(true);
+  });
 
   // フォーム値が変更されたら即座に自動保存
-  selectSortBy.addEventListener('change', saveSettings);
-  selectDescending.addEventListener('change', saveSettings);
-  selectUrlSortMode.addEventListener('change', saveSettings);
+  selectSortBy?.addEventListener('change', saveSettings);
+  selectDescending?.addEventListener('change', saveSettings);
+  selectUrlSortMode?.addEventListener('change', saveSettings);
 });

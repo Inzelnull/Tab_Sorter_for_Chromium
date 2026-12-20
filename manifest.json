@@ -1,7 +1,8 @@
 {
   "manifest_version": 3,
   "name": "Tab Sorter for Chromium",
-  "version": "1.2.1",
+  "version": "1.2.2",
+  "minimum_chrome_version": "120",
   "description": "タブとタブグループをタイトルまたはURLで自然順・全角英数対応で整然とソートする拡張機能。ショートカットキー・オプション設定対応。",
   "permissions": [
     "tabs",
@@ -9,6 +10,9 @@
     "contextMenus",
     "storage"
   ],
+  "content_security_policy": {
+    "extension_pages": "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self'; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none';"
+  },
   "action": {
     "default_title": "タブをURL昇順ソート（右クリックでメニュー・オプション）",
     "default_icon": {
@@ -19,7 +23,8 @@
     }
   },
   "background": {
-    "service_worker": "background.js"
+    "service_worker": "background.js",
+    "type": "module"
   },
   "options_ui": {
     "page": "options.html",

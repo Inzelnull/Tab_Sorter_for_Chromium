@@ -1,0 +1,16 @@
+{
+  "name": "tab-sorter-for-chromium",
+  "version": "1.2.2",
+  "private": true,
+  "description": "タブとタブグループをタイトルまたはURLで自然順・全角英数対応で整然とソートするChromium拡張機能（Manifest V3 / 外部依存ゼロ）",
+  "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "test": "node --test test_suite.js",
+    "verify": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/verify.ps1",
+    "package": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/package.ps1"
+  },
+  "license": "UNLICENSED"
+}
