@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Tab Sorter for Chromium",
-  "version": "1.2.2",
+  "version": "1.3.0",
   "minimum_chrome_version": "120",
   "description": "タブとタブグループをタイトルまたはURLで自然順・全角英数対応で整然とソートする拡張機能。ショートカットキー・オプション設定対応。",
   "permissions": [
@@ -31,20 +31,6 @@
     "open_in_tab": true
   },
   "commands": {
-    "sort_title_asc": {
-      "suggested_key": {
-        "default": "Alt+Shift+S",
-        "mac": "Alt+Shift+S"
-      },
-      "description": "タブを昇順ソート（タイトル順）"
-    },
-    "sort_title_desc": {
-      "suggested_key": {
-        "default": "Alt+Shift+D",
-        "mac": "Alt+Shift+D"
-      },
-      "description": "タブを降順ソート（タイトル順）"
-    },
     "sort_url_asc": {
       "suggested_key": {
         "default": "Alt+Shift+U",
@@ -58,6 +44,20 @@
         "mac": "Alt+Shift+J"
       },
       "description": "タブを降順ソート（URL順）"
+    },
+    "sort_title_asc": {
+      "suggested_key": {
+        "default": "Alt+Shift+S",
+        "mac": "Alt+Shift+S"
+      },
+      "description": "タブを昇順ソート（タイトル順）"
+    },
+    "sort_title_desc": {
+      "suggested_key": {
+        "default": "Alt+Shift+D",
+        "mac": "Alt+Shift+D"
+      },
+      "description": "タブを降順ソート（タイトル順）"
     }
   },
   "icons": {

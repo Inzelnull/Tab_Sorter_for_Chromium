@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 # Tab Sorter for Chromium - セキュリティ & 整合性検証スクリプト
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'

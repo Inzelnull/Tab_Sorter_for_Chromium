@@ -172,14 +172,15 @@ describe('Test 4: 同一ドメインでのタブグループ自動作成機能',
 describe('Security 1: ストレージ設定のホワイトリスト検証とプロトタイプ汚染対策', () => {
   it('不正な型・未知の値・余分なプロパティを排除し安全な設定のみ返すこと', () => {
     const poisoned = JSON.parse(
-      '{"defaultSortBy":"<script>","defaultDescending":"true","urlSortMode":"evil","__proto__":{"polluted":true},"extra":"ignored"}'
+      '{"defaultSortBy":"<script>","defaultDescending":"true","urlSortMode":"evil","enablePageContextMenu":"false","__proto__":{"polluted":true},"extra":"ignored"}'
     );
     const sanitized = sanitizeSettings(poisoned);
 
     assert.deepEqual(sanitized, {
       defaultSortBy: DEFAULT_SETTINGS.defaultSortBy,
       defaultDescending: DEFAULT_SETTINGS.defaultDescending,
-      urlSortMode: DEFAULT_SETTINGS.urlSortMode
+      urlSortMode: DEFAULT_SETTINGS.urlSortMode,
+      enablePageContextMenu: DEFAULT_SETTINGS.enablePageContextMenu
     });
     assert.equal(({}).polluted, undefined);
     assert.equal('extra' in sanitized, false);
@@ -193,8 +194,18 @@ describe('Security 1: ストレージ設定のホワイトリスト検証とプ�
 
   it('正当な設定値はそのまま保持すること', () => {
     assert.deepEqual(
-      sanitizeSettings({ defaultSortBy: 'title', defaultDescending: true, urlSortMode: 'full' }),
-      { defaultSortBy: 'title', defaultDescending: true, urlSortMode: 'full' }
+      sanitizeSettings({
+        defaultSortBy: 'title',
+        defaultDescending: true,
+        urlSortMode: 'full',
+        enablePageContextMenu: false
+      }),
+      {
+        defaultSortBy: 'title',
+        defaultDescending: true,
+        urlSortMode: 'full',
+        enablePageContextMenu: false
+      }
     );
   });
 });

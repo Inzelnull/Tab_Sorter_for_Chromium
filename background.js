@@ -30,7 +30,7 @@ import {
  * Chrome Storage からユーザー設定を読み込み、ホワイトリスト検証済みの設定を返します。
  * 読み込みに失敗した場合や未保存・不正値の場合は安全なデフォルト値にフォールバックします。
  *
- * @returns {Promise<{ defaultSortBy: 'url'|'title', defaultDescending: boolean, urlSortMode: 'domain'|'full' }>}
+ * @returns {Promise<{ defaultSortBy: 'url'|'title', defaultDescending: boolean, urlSortMode: 'domain'|'full', enablePageContextMenu: boolean }>}
  */
 async function getSettings() {
   try {
@@ -62,8 +62,9 @@ let isSorting = false;
  * @param {Object} [options]
  * @param {'title'|'url'} [options.sortBy='title'] - ソート基準 ('title' or 'url')
  * @param {boolean} [options.descending=false] - true: 降順, false: 昇順
+ * @param {number} [options.windowId] - 対象ウィンドウID（未指定時は現在のウィンドウ）
  */
-async function sortTabsInCurrentWindow({ sortBy = 'title', descending = false } = {}) {
+async function sortTabsInCurrentWindow({ sortBy = 'title', descending = false, windowId: targetWindowId } = {}) {
   if (isSorting) {
     return;
   }
@@ -80,8 +81,11 @@ async function sortTabsInCurrentWindow({ sortBy = 'title', descending = false } 
     const settings = await getSettings();
     const urlSortMode = settings.urlSortMode;
 
-    // 現在のウィンドウに所属するタブをすべて取得
-    const tabs = await chrome.tabs.query({ currentWindow: true });
+    // 対象ウィンドウに所属するタブをすべて取得
+    const queryOptions = typeof targetWindowId === 'number' && targetWindowId >= 0
+      ? { windowId: targetWindowId }
+      : { currentWindow: true };
+    const tabs = await chrome.tabs.query(queryOptions);
     if (!tabs || tabs.length <= 1) {
       showBadgeFeedback(safeSortBy, safeDescending);
       return;
@@ -212,8 +216,10 @@ async function sortTabsInCurrentWindow({ sortBy = 'title', descending = false } 
  * 3. タブグループの位置は、所属タブの中で一番先頭（最小インデックス）にあった位置とする
  * 4. タブグループ内の並びは機能を実行する前の並びのままとする
  * 5. タブグループ名はドメイン名（'www.' を除いたホスト名）とする
+ * @param {Object} [options]
+ * @param {number} [options.windowId] - 対象ウィンドウID（未指定時は現在のウィンドウ）
  */
-async function groupTabsByDomainInCurrentWindow() {
+async function groupTabsByDomainInCurrentWindow({ windowId: targetWindowId } = {}) {
   if (isSorting) {
     return;
   }
@@ -228,7 +234,10 @@ async function groupTabsByDomainInCurrentWindow() {
       return;
     }
 
-    const tabs = await chrome.tabs.query({ currentWindow: true });
+    const queryOptions = typeof targetWindowId === 'number' && targetWindowId >= 0
+      ? { windowId: targetWindowId }
+      : { currentWindow: true };
+    const tabs = await chrome.tabs.query(queryOptions);
     if (!tabs || tabs.length <= 1) {
       showBadgeMessage('0GRP', '#10B981', '対象となるタブがありません');
       return;
@@ -449,67 +458,165 @@ chrome.commands.onCommand.addListener(async (command) => {
 });
 
 /**
- * 3. 右クリックコンテキストメニューの生成
+ * 3. 右クリックコンテキストメニューの生成（ツールバーアイコン + Webページ右クリック対応）
  *
- * 【重要: Chromium 仕様 (ACTION_MENU_TOP_LEVEL_LIMIT)】
- * 拡張機能のアクションアイコン（contexts: ['action']）の右クリックメニューには、
- * ブラウザ側の仕様として最大 6 個までしかトップレベル項目を配置できません。
- * （区切り線 separator も 1 つの項目としてカウントされます）
- * （※設定画面はChromeが右クリックメニューに「オプション」として自動生成するため自前追加は不要）
+ * 【ツールバーアイコン (`contexts: ['action']`)】
+ * Chromium 仕様 (ACTION_MENU_TOP_LEVEL_LIMIT) によりトップレベル項目は最大 6 個まで。
+ * ここでは 1 クリックで素早く操作できるようトップレベル 6 項目をそのまま配置します。
+ * （※設定画面はブラウザが右クリックメニューに「オプション」として自動生成）
+ *
+ * 【Webページ右クリック (`PAGE_MENU_CONTEXTS`)】
+ * ページ上のあらゆる箇所（空白・フレーム・選択テキスト・リンク・入力欄・画像・動画・音声）での
+ * 右クリック時に、単一の親サブメニュー「Tab Sorter for Chromium」配下へ全操作をまとめて表示します。
+ * オプション設定 (`enablePageContextMenu`) で表示/非表示をリアルタイムに切り替え可能です。
  */
+const PAGE_MENU_CONTEXTS = ['page', 'frame', 'selection', 'link', 'editable', 'image', 'video', 'audio'];
+
 let menuSetupPromise = null;
+let menuSetupPending = false;
+
+/**
+ * chrome.contextMenus.create を安全に直列実行するための補助関数。
+ * 親メニュー登録完了後に子メニューを作成するためコールバック完了を待機します。
+ *
+ * @param {chrome.contextMenus.CreateProperties} item
+ * @returns {Promise<void>}
+ */
+function createContextMenuItem(item) {
+  return new Promise((resolve) => {
+    chrome.contextMenus.create(item, () => {
+      if (chrome.runtime.lastError) {
+        // 重複等の警告を安全に無視
+        void chrome.runtime.lastError;
+      }
+      resolve();
+    });
+  });
+}
 
 function setupContextMenus() {
   if (menuSetupPromise) {
+    menuSetupPending = true;
     return menuSetupPromise;
   }
 
   menuSetupPromise = (async () => {
     try {
-      if (chrome.contextMenus && chrome.contextMenus.removeAll) {
-        await chrome.contextMenus.removeAll();
-      }
+      do {
+        menuSetupPending = false;
 
-      const menuItems = [
-        {
-          id: 'sort_title_asc',
-          title: 'タイトル昇順でソート (A → Z, 1 → 9)',
-          contexts: ['action']
-        },
-        {
-          id: 'sort_title_desc',
-          title: 'タイトル降順でソート (Z → A, 9 → 1)',
-          contexts: ['action']
-        },
-        {
-          id: 'sort_url_asc',
-          title: 'URL昇順でソート (ドメイン・パス順)',
-          contexts: ['action']
-        },
-        {
-          id: 'sort_url_desc',
-          title: 'URL降順でソート (ドメイン・パス順)',
-          contexts: ['action']
-        },
-        {
-          id: 'sep_group',
-          type: 'separator',
-          contexts: ['action']
-        },
-        {
-          id: 'group_by_domain',
-          title: '同一ドメインでタブグループを作成',
-          contexts: ['action']
+        if (chrome.contextMenus && chrome.contextMenus.removeAll) {
+          await chrome.contextMenus.removeAll();
         }
-      ];
 
-      for (const item of menuItems) {
-        chrome.contextMenus.create(item, () => {
-          if (chrome.runtime.lastError) {
-            void chrome.runtime.lastError;
+        const settings = await getSettings();
+
+        // -------------------------------------------------------------------
+        // (A) ツールバーアイコン右クリック用メニュー（最大6項目）
+        // -------------------------------------------------------------------
+        const actionMenuItems = [
+          {
+            id: 'sort_url_asc',
+            title: 'URL昇順でソート (ドメイン・パス順)',
+            contexts: ['action']
+          },
+          {
+            id: 'sort_url_desc',
+            title: 'URL降順でソート (ドメイン・パス順)',
+            contexts: ['action']
+          },
+          {
+            id: 'sort_title_asc',
+            title: 'タイトル昇順でソート (A → Z, 1 → 9)',
+            contexts: ['action']
+          },
+          {
+            id: 'sort_title_desc',
+            title: 'タイトル降順でソート (Z → A, 9 → 1)',
+            contexts: ['action']
+          },
+          {
+            id: 'sep_group',
+            type: 'separator',
+            contexts: ['action']
+          },
+          {
+            id: 'group_by_domain',
+            title: '同一ドメインでタブグループを作成',
+            contexts: ['action']
           }
-        });
-      }
+        ];
+
+        for (const item of actionMenuItems) {
+          await createContextMenuItem(item);
+        }
+
+        // -------------------------------------------------------------------
+        // (B) Webページ右クリック用コンテキストメニュー（親サブメニュー配下に集約）
+        // -------------------------------------------------------------------
+        if (settings.enablePageContextMenu) {
+          await createContextMenuItem({
+            id: 'page_root',
+            title: 'Tab Sorter for Chromium',
+            contexts: PAGE_MENU_CONTEXTS
+          });
+
+          const pageMenuItems = [
+            {
+              id: 'page_sort_url_asc',
+              parentId: 'page_root',
+              title: 'URL昇順でソート (ドメイン・パス順)',
+              contexts: PAGE_MENU_CONTEXTS
+            },
+            {
+              id: 'page_sort_url_desc',
+              parentId: 'page_root',
+              title: 'URL降順でソート (ドメイン・パス順)',
+              contexts: PAGE_MENU_CONTEXTS
+            },
+            {
+              id: 'page_sort_title_asc',
+              parentId: 'page_root',
+              title: 'タイトル昇順でソート (A → Z, 1 → 9)',
+              contexts: PAGE_MENU_CONTEXTS
+            },
+            {
+              id: 'page_sort_title_desc',
+              parentId: 'page_root',
+              title: 'タイトル降順でソート (Z → A, 9 → 1)',
+              contexts: PAGE_MENU_CONTEXTS
+            },
+            {
+              id: 'page_sep_group',
+              parentId: 'page_root',
+              type: 'separator',
+              contexts: PAGE_MENU_CONTEXTS
+            },
+            {
+              id: 'page_group_by_domain',
+              parentId: 'page_root',
+              title: '同一ドメインでタブグループを作成',
+              contexts: PAGE_MENU_CONTEXTS
+            },
+            {
+              id: 'page_sep_options',
+              parentId: 'page_root',
+              type: 'separator',
+              contexts: PAGE_MENU_CONTEXTS
+            },
+            {
+              id: 'page_open_options',
+              parentId: 'page_root',
+              title: 'オプション設定を開く...',
+              contexts: PAGE_MENU_CONTEXTS
+            }
+          ];
+
+          for (const item of pageMenuItems) {
+            await createContextMenuItem(item);
+          }
+        }
+      } while (menuSetupPending);
     } catch (error) {
       console.warn('Tab Sorter: コンテキストメニューのセットアップ中にエラー:', error);
     } finally {
@@ -528,25 +635,48 @@ chrome.runtime.onStartup.addListener(() => {
   void setupContextMenus();
 });
 
+// オプション画面でページ右クリックメニュー表示設定が変更されたら即座にメニューを再構築
+if (chrome.storage && chrome.storage.onChanged) {
+  chrome.storage.onChanged.addListener((changes, areaName) => {
+    if (areaName === 'sync' && Object.prototype.hasOwnProperty.call(changes, 'enablePageContextMenu')) {
+      void setupContextMenus();
+    }
+  });
+}
+
 /**
  * 4. コンテキストメニュー選択時のイベントハンドラ
  */
-chrome.contextMenus.onClicked.addListener(async (info) => {
+chrome.contextMenus.onClicked.addListener(async (info, tab) => {
+  const windowId = tab && typeof tab.windowId === 'number' ? tab.windowId : undefined;
+
   switch (info.menuItemId) {
     case 'sort_title_asc':
-      await sortTabsInCurrentWindow({ sortBy: 'title', descending: false });
+    case 'page_sort_title_asc':
+      await sortTabsInCurrentWindow({ sortBy: 'title', descending: false, windowId });
       break;
     case 'sort_title_desc':
-      await sortTabsInCurrentWindow({ sortBy: 'title', descending: true });
+    case 'page_sort_title_desc':
+      await sortTabsInCurrentWindow({ sortBy: 'title', descending: true, windowId });
       break;
     case 'sort_url_asc':
-      await sortTabsInCurrentWindow({ sortBy: 'url', descending: false });
+    case 'page_sort_url_asc':
+      await sortTabsInCurrentWindow({ sortBy: 'url', descending: false, windowId });
       break;
     case 'sort_url_desc':
-      await sortTabsInCurrentWindow({ sortBy: 'url', descending: true });
+    case 'page_sort_url_desc':
+      await sortTabsInCurrentWindow({ sortBy: 'url', descending: true, windowId });
       break;
     case 'group_by_domain':
-      await groupTabsByDomainInCurrentWindow();
+    case 'page_group_by_domain':
+      await groupTabsByDomainInCurrentWindow({ windowId });
+      break;
+    case 'page_open_options':
+      if (chrome.runtime.openOptionsPage) {
+        chrome.runtime.openOptionsPage();
+      } else {
+        await chrome.tabs.create({ url: chrome.runtime.getURL('options.html') });
+      }
       break;
     default:
       break;

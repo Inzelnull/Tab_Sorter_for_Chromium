@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 # Tab Sorter for Chromium - 最小構成リリースZIPパッケージングスクリプト
 # テストコード・ドキュメント・開発スクリプトを除外し、実行に必要な最小ファイルのみを同梱します。
 Set-StrictMode -Version Latest

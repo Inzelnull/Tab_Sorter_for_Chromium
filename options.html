@@ -17,7 +17,7 @@
           <p class="app-subtitle">タブとタブグループの整然とした並び替え・ショートカット設定</p>
         </div>
       </div>
-      <div id="versionBadge" class="header-badge">v1.2.2</div>
+      <div id="versionBadge" class="header-badge">v1.3.0</div>
     </header>
 
     <main class="main-content">
@@ -124,6 +124,22 @@
               </select>
             </div>
           </div>
+
+          <!-- 設定項目 4: Webページ上の右クリックコンテキストメニュー表示 -->
+          <div class="setting-item">
+            <div class="setting-text">
+              <label for="enablePageContextMenu" class="setting-label">Webページ上の右クリックメニュー表示</label>
+              <p class="setting-hint">
+                Webページ上の任意の場所を右クリックした際のコンテキストメニューに「Tab Sorter for Chromium」サブメニューを表示します。
+              </p>
+            </div>
+            <div class="setting-control">
+              <select id="enablePageContextMenu" class="select-input">
+                <option value="true" selected>表示する（推奨）</option>
+                <option value="false">表示しない（アイコン右クリックのみ）</option>
+              </select>
+            </div>
+          </div>
         </div>
       </section>
 
@@ -146,8 +162,8 @@
             </div>
             <div class="ref-card">
               <div class="ref-badge">マウス右クリック</div>
-              <h3>アイコンを右クリック</h3>
-              <p>メニューから「タイトル昇順/降順」「URL昇順/降順」のソートや、「同一ドメインでタブグループを作成」をいつでも直接選べます。</p>
+              <h3>ページ・アイコンを右クリック</h3>
+              <p>Webページ上またはツールバーアイコンの右クリックメニューから、各種ソート・同一ドメインでのタブグループ作成・設定画面をいつでも選べます。</p>
             </div>
             <div class="ref-card">
               <div class="ref-badge">キーボード</div>

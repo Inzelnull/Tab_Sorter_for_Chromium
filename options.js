@@ -23,11 +23,18 @@ import { DEFAULT_SETTINGS, sanitizeSettings } from './lib/core.js';
  * 各コマンド名に対する人間向けのわかりやすい日本語表示ラベル
  */
 const COMMAND_LABELS = Object.freeze({
-  sort_title_asc: 'タイトル昇順ソート (A → Z, 1 → 9)',
-  sort_title_desc: 'タイトル降順ソート (Z → A, 9 → 1)',
   sort_url_asc: 'URL昇順ソート (ドメイン・パス順)',
-  sort_url_desc: 'URL降順ソート (ドメイン・パス順)'
+  sort_url_desc: 'URL降順ソート (ドメイン・パス順)',
+  sort_title_asc: 'タイトル昇順ソート (A → Z, 1 → 9)',
+  sort_title_desc: 'タイトル降順ソート (Z → A, 9 → 1)'
 });
+
+const COMMAND_ORDER = Object.freeze([
+  'sort_url_asc',
+  'sort_url_desc',
+  'sort_title_asc',
+  'sort_title_desc'
+]);
 
 /**
  * 許可されたブラウザ内部ショートカット設定URL（ホワイトリスト固定）
@@ -70,6 +77,7 @@ const manualGuideDetailsEl = document.getElementById('manualGuideDetails');
 const selectSortBy = document.getElementById('defaultSortBy');
 const selectDescending = document.getElementById('defaultDescending');
 const selectUrlSortMode = document.getElementById('urlSortMode');
+const selectEnablePageContextMenu = document.getElementById('enablePageContextMenu');
 const toastEl = document.getElementById('toast');
 
 // =============================================================================
@@ -137,7 +145,15 @@ async function loadAndRenderShortcuts() {
 
   try {
     const commands = await chrome.commands.getAll();
-    const validCommands = commands.filter(cmd => cmd.name && cmd.name !== '_execute_action');
+    const validCommands = commands
+      .filter(cmd => cmd.name && cmd.name !== '_execute_action')
+      .sort((a, b) => {
+        const idxA = COMMAND_ORDER.indexOf(a.name);
+        const idxB = COMMAND_ORDER.indexOf(b.name);
+        const orderA = idxA === -1 ? Number.MAX_SAFE_INTEGER : idxA;
+        const orderB = idxB === -1 ? Number.MAX_SAFE_INTEGER : idxB;
+        return orderA - orderB;
+      });
 
     if (validCommands.length === 0) {
       renderPlaceholder(shortcutsListEl, 'ショートカットが見つかりませんでした。');
@@ -242,6 +258,9 @@ async function loadSettings() {
     selectSortBy.value = safe.defaultSortBy;
     selectDescending.value = safe.defaultDescending ? 'true' : 'false';
     selectUrlSortMode.value = safe.urlSortMode;
+    if (selectEnablePageContextMenu) {
+      selectEnablePageContextMenu.value = safe.enablePageContextMenu ? 'true' : 'false';
+    }
   } catch (err) {
     console.error('Tab Sorter: 設定の読み込みに失敗しました。', err);
   }
@@ -255,7 +274,10 @@ async function saveSettings() {
     const validated = sanitizeSettings({
       defaultSortBy: selectSortBy.value,
       defaultDescending: selectDescending.value === 'true',
-      urlSortMode: selectUrlSortMode.value
+      urlSortMode: selectUrlSortMode.value,
+      enablePageContextMenu: selectEnablePageContextMenu
+        ? selectEnablePageContextMenu.value !== 'false'
+        : DEFAULT_SETTINGS.enablePageContextMenu
     });
 
     await chrome.storage.sync.set(validated);
@@ -318,4 +340,5 @@ document.addEventListener('DOMContentLoaded', async () => {
   selectSortBy?.addEventListener('change', saveSettings);
   selectDescending?.addEventListener('change', saveSettings);
   selectUrlSortMode?.addEventListener('change', saveSettings);
+  selectEnablePageContextMenu?.addEventListener('change', saveSettings);
 });

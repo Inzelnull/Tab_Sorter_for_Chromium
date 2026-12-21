@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 # Tab Sorter for Chromium - アイコン自動生成スクリプト
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
